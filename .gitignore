@@ -1,24 +1,25 @@
-# Compiled class file
-*.class
+# 本地密钥（绝不提交）
+.env.local
+.env
 
-# Log file
-*.log
+# Python
+python-api/venv/
+python-api/.cache/
+__pycache__/
+*.pyc
 
-# BlueJ files
-*.ctxt
+# Java
+java-api/target/
+java-api/data/
 
-# Mobile Tools for Java (J2ME)
-.mtj.tmp/
+# 前端 / 文档生成脚本
+node_modules/
+dist/
 
-# Package Files #
-*.jar
-*.war
-*.nar
-*.ear
-*.zip
-*.tar.gz
-*.rar
+# 模型权重（体积大，走本机缓存，不进仓库）
+models/
 
-# virtual machine crash logs, see http://www.java.com/en/download/help/error_hotspot.xml
-hs_err_pid*
-replay_pid*
+# IDE
+.idea/
+.vscode/
+*.iml

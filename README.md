@@ -1,2 +1,300 @@
-# campus-rag
-毕业设计项目
+# 基于检索增强生成（RAG）的校园公文通可信问答系统
+
+深圳大学本科毕业设计项目。系统以校园公文通通知公告为知识库，提供带**引用溯源**和**置信度拒答**的可信问答能力，避免大模型"一本正经地胡说"。
+
+整体采用三层分离架构：
+
+```
+浏览器
+  │  http://localhost:5173
+  ▼
+Vue 3 前端（Vite + Element Plus + Pinia）
+  │  /api 代理 → http://localhost:8080
+  ▼
+Java 业务端（Spring Boot 3 + MyBatis-Plus + H2 + JWT + Spring Security）
+  │  HTTP（RestTemplate）→ http://localhost:8000/api/rag/query
+  ▼
+Python RAG 服务（FastAPI）
+  Query Rewrite（规则版，口语→规范）→ 分块 → BM25 + bge 向量 → RRF 融合 → bge-reranker
+  → 置信度阈值拒答 → LLM 生成 + 强制引用
+```
+
+---
+
+## 一、环境要求
+
+| 组件 | 版本 | 说明 |
+|---|---|---|
+| JDK | 17 | 本机路径 `D:\tools\jdk\jdk17`；需设置 `JAVA_HOME` |
+| Maven | 3.9+ | 走 `.mvn/settings-local.xml`，依赖从阿里云镜像下载 |
+| Python | 3.10+（建议 3.11） | 已建好虚拟环境 `python-api\venv` |
+| Node.js | 18+（本机 v24） | 前端构建与开发服务器 |
+
+> 端口约定：Python `8000`、Java `8080`、前端开发服务器 `5173`。Java 端 H2 数据库为文件库，数据落在 `java-api\data\campus_rag.mv.db`，无需单独安装 MySQL。
+
+### 配置大模型密钥（可选，但强烈建议）
+
+不配也能跑，但 `LLMGenerator` 会用 Mock 拼接答案；配上才是真正的 qwen-plus 生成。
+
+1. 到阿里云百炼控制台 https://bailian.console.aliyun.com/ 右上角「API-KEY」创建密钥；
+2. 打开项目根目录的 `.env.local`，把 key 填到等号右边（不加引号、不留空格）：
+
+```
+DASHSCOPE_API_KEY=sk-你的32位密钥
+```
+
+`.env.local` 已被 `.gitignore` 忽略，不会进版本库。读取优先级：命令行显式传参 > 系统环境变量 > `.env.local`。
+
+验证是否生效：重启 Python 服务后访问 `http://localhost:8000/health`，`llm` 字段应从 `mock` 变成 `qwen-plus`。
+
+---
+
+## 二、启动顺序（重要）
+
+**必须按 Python → Java → 前端的顺序启动**，因为 Java 启动后要调 Python 的接口，前端代理指向 Java。
+
+### 1. 启动 Python RAG 服务（端口 8000）
+
+```powershell
+cd D:\campus-rag\python-api
+$env:HF_HUB_OFFLINE = "1"          # 用本地已下载的模型，避免联网
+$env:PYTHONIOENCODING = "utf-8"    # Windows 控制台中文不乱码
+venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+- 首次启动需要加载 bge 向量模型 + bge-reranker 模型，约 1~2 分钟；之后命中向量缓存，约 10 秒。
+- 验证：访问 `http://localhost:8000/health`，应返回：
+
+```json
+{"status":"ok","data_source":"notices_50.json","chunk_count":1338,"llm":"mock","rerank":true}
+```
+
+- 接口文档：`http://localhost:8000/docs`
+
+### 2. 启动 Java 业务端（端口 8080）
+
+```powershell
+cd D:\campus-rag\java-api
+$env:JAVA_HOME = "D:\tools\jdk\jdk17"
+$env:Path = "D:\tools\jdk\jdk17\bin;$env:Path"
+mvn -q -s .mvn\settings-local.xml spring-boot:run
+```
+
+- 验证：访问 `http://localhost:8080/api/health`，应返回：
+
+```json
+{"code":200,"message":"success","data":{"service":"campus-rag-java","status":"up"}}
+```
+
+- 接口文档（Swagger UI）：`http://localhost:8080/swagger-ui.html`
+- H2 控制台：`http://localhost:8080/h2-console`（JDBC URL 填 `jdbc:h2:file:./data/campus_rag;MODE=MySQL;DATABASE_TO_LOWER=TRUE;AUTO_SERVER=TRUE`，用户名 `sa`，密码空）
+- 首次启动会自动执行 `schema.sql` 建表（`CREATE TABLE IF NOT EXISTS`，可重复执行）。
+
+### 3. 启动 Vue 前端（端口 5173）
+
+```powershell
+cd D:\campus-rag\frontend
+npm install          # 仅首次需要（已装过可跳过）
+npm run dev -- --host 127.0.0.1 --port 5173
+```
+
+- 打开浏览器访问 `http://localhost:5173`
+- 开发服务器把 `/api` 开头的请求代理到 `http://localhost:8080`，所以不需要在 Java 端额外配 CORS（Java 端已额外开启 CORS 白名单，直连 8080 也能用）。
+- 生产构建：`npm run build`，产物在 `frontend\dist`。
+
+---
+
+## 三、功能验证步骤
+
+1. 打开 `http://localhost:5173`，会自动跳到 `/login`。
+2. 切到「注册」tab，填用户名（≥3 位）和密码（≥6 位）注册；成功后自动切回登录 tab。
+3. 用刚注册的账号登录，进入聊天页 `/chat`。
+4. **正样本提问**（知识库能答）：输入「国家奖学金评审的条件有哪些？」→ 返回带 `[1][2][3]` 引用标记的答案，下方显示置信度标签（如 0.99）和「引用来源」卡片列表，侧边栏出现记为「已答」的历史记录。
+   - 试一句口语化的「饭卡丢了咋整」，答案上方会多出一行蓝色提示「已按规范问法检索：校园一卡通丢失挂失补办」，可直观看到 Query Rewrite 起作用。
+5. **负样本提问**（知识库答不了）：输入「今天食堂几点关门？」→ 正确拒答，回答为「抱歉，未在校园公文通中找到与您问题相关的有效信息…」，置信度远低于 0.8。
+6. 点击侧边栏历史条目可回看该次问答；「＋ 新对话」清空当前对话区；「退出」清除本地 token 并回到登录页。
+
+---
+
+## 四、接口一览
+
+| 方法 | 路径 | 鉴权 | 请求体 | 说明 |
+|---|---|---|---|---|
+| POST | `/api/auth/register` | 否 | `{username, password, nickname}` | 注册，密码 BCrypt 加密存库 |
+| POST | `/api/auth/login` | 否 | `{username, password}` | 登录，返回 `{token, userId, username, nickname}` |
+| POST | `/api/chat` | Bearer token | `{query, topK=5, threshold=0.95}` | 提问（非流式），返回一条 `QaHistory`（含 answer、citations、confidence、shouldReject 等） |
+| POST | `/api/chat/stream` | Bearer token | 同上 | 提问（**SSE 流式**），边检索边生成边推送，末了补发 `history` 事件 |
+| GET | `/api/chat/history` | Bearer token | - | 当前用户的问答历史列表 |
+| GET | `/api/health` | 否 | - | Java 端健康检查 |
+| POST | `/api/rag/query` | 否（Python 端） | `{query, top_k=5, threshold=0.95}` | Python RAG 核心问答接口 |
+| POST | `/api/rag/query/stream` | 否（Python 端） | 同上 | Python RAG 流式接口（SSE） |
+| GET | `/health` | 否（Python 端） | - | Python 端健康检查 |
+
+统一响应包装：`{"code": 200, "message": "success", "data": ...}`；业务失败时 `code` 非 200，前端 axios 拦截器统一提示。
+
+`QaHistory` 字段：`id, userId, query, rewrittenQuery, answer, citations, retrieved, confidence, shouldReject, hallucinationRisk, createdAt`。其中 `citations` 和 `retrieved` 是 **JSON 字符串**（Java 端存 CLOB），前端用 `parseJson` 解析后再渲染；`rewrittenQuery` 是规则改写后实际用于检索的问法，与 `query` 相同表示未改写，前端据此决定是否显示"已按规范问法检索：xxx"提示。
+
+---
+
+## 五、目录结构
+
+```
+D:\campus-rag\
+├── README.md              # 本文件
+├── python-api\            # Python RAG 服务（FastAPI）
+│   ├── app\
+│   │   ├── main.py        # FastAPI 入口，/api/rag/query、/health
+│   │   ├── config.py      # 数据源切换（DATA_SOURCE = mock / wechat）
+│   │   ├── core\          # chunker / retriever / generator / rewriter（规则版 Query Rewrite）
+│   │   ├── index\         # vector_index / reranker
+│   │   └── data\          # 数据加载器（mock_loader、wechat_loader）
+│   ├── data\mock\         # notices_50.json（50 条 mock 公文通）
+│   ├── .cache\            # 向量缓存文件（emb_*.npy）
+│   ├── venv\              # Python 虚拟环境
+│   └── *.py               # 评测脚本（eval_e2e.py 等）与标定脚本
+├── java-api\              # Java 业务端（Spring Boot 3）
+│   ├── pom.xml
+│   ├── .mvn\settings-local.xml   # 阿里云镜像配置
+│   └── src\main\
+│       ├── java\com\campusrag\
+│       │   ├── controller\   # AuthController / ChatController / HealthController
+│       │   ├── service\      # AuthService / ChatService / RagService
+│       │   ├── security\     # JwtUtil / JwtAuthenticationFilter / SecurityConfig / CurrentUser
+│       │   ├── entity\ mapper\ dto\ exception\ result\ config\
+│       └── resources\application.yml、schema.sql
+├── frontend\              # Vue 3 前端
+│   ├── package.json、vite.config.js、index.html
+│   └── src\
+│       ├── api\           # request.js（axios 封装）、auth.js、chat.js
+│       ├── stores\        # user.js（Pinia 用户状态）
+│       ├── router\        # 路由 + 登录守卫
+│       └── views\         # LoginView.vue、ChatView.vue
+└── models\                # 本地模型文件（bge 向量、bge-reranker）
+```
+
+---
+
+## 六、常见问题
+
+**Q1：Maven 拉依赖卡住 / 连不上内网 Nexus？**
+必须带 `-s .mvn\settings-local.xml`，该文件把镜像指向阿里云并指定本地仓库 `D:/DevCache/m2/repository`。不加 `-s` 会走默认 settings 里连不上的内网 Nexus。
+
+**Q2：`mvn` 或 `java` 报版本不对？**
+本机默认 JDK 可能是 1.8。每条命令前显式设置 `$env:JAVA_HOME = "D:\tools\jdk\jdk17"` 并把其 `bin` 放到 `PATH` 最前。
+
+**Q3：PowerShell 里用 `Invoke-RestMethod` 发中文提问，结果全被拒答（置信度 0.001）？**
+这是 PowerShell 5 的编码问题，中文被按系统编码发出导致乱码，不是接口 bug。测试请用 Python `urllib` 显式 UTF-8 发送，或直接在浏览器页面里提问。
+
+**Q4：Python 启动报 `SyntaxError: (unicode error) 'unicodeescape'`？**
+`main.py` 顶部 docstring 含 Windows 路径，必须写成 `r"""..."""` 原始字符串。
+
+**Q5：Python 启动很慢？**
+首次要加载两个 bge 模型。之后向量索引命中 `.cache\emb_*.npy` 缓存，约 10 秒。
+
+**Q6：没有设置 `DASHSCOPE_API_KEY`，答案是什么？**
+此时 `LLMGenerator` 用 Mock 生成，只返回引用拼接的结构化答案，用于展示链路；在 `.env.local` 填好 key（或设置同名环境变量）并重启 Python 服务后自动切换为真实 `qwen-plus` 生成。`/health` 的 `llm` 字段会从 `mock` 变为 `qwen-plus`。
+
+**Q7：如何切换到企微真实数据源？**
+修改 `python-api\app\config.py` 里的 `DATA_SOURCE = "wechat"`，并在 `DATA_CONFIG["wechat"]` 填入 `api_key`、`corp_id`（只读接口）。
+
+**Q8：前端能直接访问 8080 吗？**
+可以。开发时页面走 5173 代理；Java 端 `SecurityConfig` 已开启 CORS，直连 8080 也允许。
+
+---
+
+## 七、关键参数说明
+
+- **拒答阈值 `threshold = 0.95`**：取检索结果 top-1 的 `rerank_score` 作为置信度。
+  - 标定脚本：`calibrate_threshold.py`（v2 版，**走完整链路含 Query Rewrite**，30 条正样本 / 25 条负样本）
+  - 分布：正样本 **0.9836 ~ 0.9997**（均值 0.9951），负样本 **0.0018 ~ 0.9306**（均值 0.2274）
+  - 取值理由：0.95 落在最大负样本 0.9306 之上、最小正样本 0.9836 之下，两侧都有余量，判别准确率 100%（55/55）
+  - 为什么从 0.8 改到 0.95：v1 标定只用 5 正 / 5 负，掩盖了口语问法的分数塌陷；接入 Query Rewrite 后正样本普遍抬到 0.98+，阈值才有上移空间，同时能挡住「深圳大学排名多少」这类同词不同义的误命中（0.9306）
+  - 代价：阈值偏高偏保守，宁可拒答也不误答；语料规模变大后需重新标定
+- **`topK = 5`**：混合检索返回前 5 个块送 reranker。
+- **检索链路**：Query Rewrite（规则版，口语→规范，多候选取最高分）→ BM25（jieba 分词）+ bge 稠密向量 → RRF 融合 → bge-reranker 重排 → 阈值拒答 → LLM 生成并强制附带 `[n]` 引用。
+- **评测脚本**：`eval_ablation.py`（消融）、`eval_traps.py`（诱导陷阱）、`eval_vector.py`、`eval_rerank.py`、`eval_rewrite.py`（规则改写前后对比）、`eval_e2e.py`（端到端）、`calibrate_threshold.py`（阈值标定），结果在同名 `*_result.txt`。
+
+### 生成 prompt 的约束（防"推断式幻觉"）
+
+实测发现，prompt 只写"禁止编造信息"挡不住模型的"合理补全"——例如国家奖学金问题，它会输出"虽未展开具体内容，但结合同类奖学金要求，可确认需满足…"，而引用指向的原文并没有这句话。因此 [generator.py](file:///D:/campus-rag/python-api/app/core/generator.py) 里把规则写成三组硬约束：
+
+| 组 | 约束 |
+|---|---|
+| 事实边界 | 只用参考内容；禁止推断、联想、"合理补全"；只答一部分时，用**一句话合并**说明"通知中未说明 X、Y"，不逐条罗列 |
+| 引用要求 | 每条结论后必须带 `[n]`；编号只能取自参考内容，不得编造或错配 |
+| 输出格式 | 不复述问题、不写套话；分点作答，最多 5 条要点，200 字以内 |
+
+调用参数：`temperature=0.2`（可信问答要稳定复现）、`max_tokens=600`。非 200 响应会抛 `RuntimeError` 而不是静默返回空串。
+
+**实测耗时**：正常回答 12~20 秒（耗时主要在 DashScope 远端生成），拒答路径约 5 秒——因为拒答在调用模型之前就返回了，这也是"先阈值后生成"设计的一个可观测证据。
+
+## 八、规则版 Query Rewrite 说明
+
+**要解决的问题**：bge-reranker 对口语化问法打分偏低。实测「校园一卡通丢了怎么办」得 0.982，改成「我校园卡找不到了怎么办」只有 0.487，低于阈值 0.8 被误拒，而两次检索命中的其实是同一篇《关于校园一卡通充值及补办服务调整的通知》——错在问法不规范，不在检索。
+
+**实现**（`app/core/rewriter.py`）：三层逐级生成候选问题，再由 `HybridRetriever.retrieve_best()` 取分数最高的那组检索结果。
+
+| 层 | 作用 | 示例 |
+|---|---|---|
+| L1 口语清洗 | 去掉「请问/你好/我/一下」等无信息词 | 我校园卡找不到了 → 校园卡找不到了 |
+| L2 实体归一 | 口语简称 → 公文规范名 | 饭卡 / 校园卡 / 卡 → 校园一卡通；保研 → 推荐免试研究生；国奖 → 国家奖学金 |
+| L3 意图归一 | 口语意图 → 公文表述 | 丢了 / 找不到了 → 「校园一卡通丢失挂失补办」；几个名额 → 「国家奖学金名额分配」 |
+
+**安全约束**：只有同时命中实体和意图才做 L3 扩展，且绝不生成"只留实体"的裸扩展。否则「中南大学图书馆在哪」会被改写成「图书馆」，反而命中本校图书馆通知造成误答（实测该陷阱分数会从 0.099 涨到 0.980）。
+
+**效果**（`eval_rewrite.py`，31 条样本）：
+
+| 指标 | 改写前 | 改写后 |
+|---|---|---|
+| 正样本通过率（含 10 条口语同义问法） | 47.4%（9/19） | **100%（19/19）** |
+| 负样本拒答率（含 5 条陷阱） | 100%（12/12） | **100%（12/12）** |
+| 总判定正确率 | 67.7%（21/31） | **100%（31/31）** |
+
+端到端回归 `eval_e2e.py` 仍为 14/14。
+
+**已知局限**：
+- 词表是人工维护的，覆盖不到的词（如「饭票丢了」）不会触发改写；后期接 qwen-plus 后把 `rewrite()` 换成 LLM 改写即可，调用方接口不变。
+- 改写会拉升个别陷阱类问题的分数，但目前仍低于阈值。实测「校医院体检预约流程」0.378 → 0.583、「宿舍空调维修电话」0.169 → 0.447，均未越过 0.95，但阈值安全边际比之前小了。换成 LLM 改写后必须重新标定阈值。
+- 改写只用于检索，答案生成仍用原问题，避免改写引入的事实偏差进入回答。
+
+## 九、流式输出（SSE）说明
+
+**解决的问题**：非流式时，用户点发送后要干等 12~20 秒才有反应，什么都看不到。改成流式后：2 秒内先给"按什么检索"的反馈，5 秒左右开始吐字，9 秒左右结束。
+
+**三层各自的职责**：
+
+| 层 | 做法 |
+|---|---|
+| Python | `/api/rag/query/stream` 用 `StreamingResponse` 推 SSE；`dashscope.Generation.call(stream=True, incremental_output=True)` 逐段产出；无 key 时把 Mock 答案切块吐出，保证没 key 也能验证前端链路 |
+| Java | `StreamingResponseBody` + `RestTemplate.execute` 边读边写，**原样透传**不缓存；同时累计文本，收到 `done` 事件后解析并落库，再补发一条 `history` 事件 |
+| Vue | 不用 EventSource（只能 GET、带不了 token），改用 `fetch` + `ReadableStream` 手动切 SSE 帧，边收边 `answer += delta` |
+
+**事件序列**：
+
+```
+meta       马上（几十毫秒）  {rewritten_candidates, threshold}
+retrieval  约 2~5 秒         {rewritten_query, confidence}   实际用哪句检索
+delta      ×N                {text}                          答案增量
+done                         {answer, citations, confidence, should_reject, hallucination_risk, retrieved}
+history                      {id}                            落库后的记录 id，前端据此刷新侧边栏
+reject / error               拒答（不调模型）或生成失败
+```
+
+**两个踩过的坑**（也是这套实现里最关键的地方）：
+
+1. **检索必须放进生成器内部**。第一版把检索写在路由函数里，结果 `meta` 事件要等检索完（约 18 秒）才发出去，流式等于白做。现在 `meta` 在检索之前就 yield，改写是纯规则匹配，几十毫秒。
+2. **Vite dev 代理不会在上游结束后给客户端发结束帧**。直连 Java 时连接 3.5 秒正常 EOF，经 5173 代理则一直挂着。所以前端不依赖 EOF 判断结束，而是以 `history`（成功）或 `error`（失败）事件作为收尾标志，并主动 `reader.cancel()` 释放连接。
+
+**顺带的性能优化**：`retrieve_best` 增加 `early_stop=0.98`——CPU 上 bge-reranker 每次精排约 5 秒，某个候选已经拿到 0.98 以上就没必要再试后面的候选（取最高分的语义不变，结论不会变），口语问法场景通常只跑 1 个候选就结束。
+
+**实测时序**（「饭卡丢了咋整」，经 5173 代理全链路）：
+
+| 节点 | 时间 |
+|---|---|
+| meta（候选问法） | 2.05s |
+| retrieval（实际按「校园一卡通丢失挂失补办」检索，conf 0.996） | 4.64s |
+| 首个 delta | 4.95s |
+| done（241 字 / 5 条引用，共 34 个增量） | 8.82s |
+| history（id 落库） | 8.83s |
+
+同一问题改造前需要 20~28 秒才有完整答案，且全程白屏。

@@ -1,0 +1,56 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: campus-rag-java
+  datasource:
+    # H2 文件库：零配置。数据文件在 ./data/campus_rag.mv.db
+    # 后续换 MySQL：只需改 url / driver-class-name / username / password 四项
+    url: jdbc:h2:file:./data/campus_rag;MODE=MySQL;DATABASE_TO_LOWER=TRUE;AUTO_SERVER=TRUE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+  sql:
+    init:
+      # 每次启动执行 schema.sql（用 CREATE TABLE IF NOT EXISTS，可重复执行）
+      mode: always
+      schema-locations: classpath:schema.sql
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+  jackson:
+    default-property-inclusion: non_null
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    banner: false
+    db-config:
+      id-type: auto
+
+# ---------- 业务配置（自定义） ----------
+rag:
+  python:
+    # Python RAG 服务地址（FastAPI）
+    base-url: http://localhost:8000
+    # 调 /api/rag/query 的超时（毫秒）：检索+rerank+生成较慢，给足时间
+    timeout-ms: 120000
+
+jwt:
+  # 生产环境应改为环境变量；毕设阶段先写死
+  secret: campus-rag-jwt-secret-key-for-shenzhen-university-graduation-project-2027
+  # 过期时间（毫秒）：72 小时
+  expiration-ms: 259200000
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+
+logging:
+  level:
+    com.campusrag: info
