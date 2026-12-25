@@ -22,6 +22,9 @@ from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from core.intent import detect_intent
+from core.notice_lister import list_notices
+
 app = FastAPI(title="深圳大学计软学院 RAG 问答系统")
 
 # ---------- 全局状态 ----------
@@ -102,6 +105,24 @@ async def rag_query(req: QueryReq):
     # 0. 规则版 Query Rewrite：口语问法 → 规范检索式（多候选，检索时取最高分）
     rw = rewriter.rewrite(req.query)
 
+    # 0.5 意图分流：列表式查询（"最近有讲座吗"）走公告聚合，不走单文档阈值+LLM
+    intent = detect_intent(req.query)
+    if intent == "list":
+        lst = list_notices(retriever, rw["candidates"], req.query, top_k=max(req.top_k * 2, 10))
+        return {
+            "query": req.query,
+            "intent": "list",
+            "rewritten_query": req.query,
+            "rewrite_rules": rw["rules"],
+            "answer": lst["answer"],
+            "citations": [],
+            "notices": lst["notices"],
+            "confidence": lst["confidence"],
+            "should_reject": lst["should_reject"],
+            "hallucination_risk": False,
+            "retrieved": [],
+        }
+
     # 1. 混合检索 + 置信度（多候选取最优）
     out = retriever.retrieve_best(rw["candidates"], top_k=req.top_k)
     results = out["results"]
@@ -117,6 +138,7 @@ async def rag_query(req: QueryReq):
 
     return {
         "query": req.query,
+        "intent": "qa",
         "rewritten_query": out.get("query_used", req.query),
         "rewrite_rules": rw["rules"],
         "answer": gen["answer"],
@@ -153,6 +175,7 @@ def rag_query_stream(req: QueryReq):
 
     # 改写是纯规则匹配，几十毫秒，可以放在响应头之前算
     rw = rewriter.rewrite(req.query)
+    intent = detect_intent(req.query)
 
     def sse(obj) -> str:
         return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
@@ -162,9 +185,38 @@ def rag_query_stream(req: QueryReq):
         yield sse({
             "type": "meta",
             "query": req.query,
+            "intent": intent,
             "rewritten_candidates": rw["candidates"],
             "threshold": req.threshold,
         })
+
+        # ①.5 列表式查询：公告聚合应答，不做单文档阈值拒答，也不调用 LLM
+        if intent == "list":
+            lst = list_notices(retriever, rw["candidates"], req.query, top_k=max(req.top_k * 2, 10))
+            yield sse({
+                "type": "retrieval",
+                "intent": "list",
+                "rewritten_query": req.query,
+                "confidence": lst["confidence"],
+                "chunk_count": len(lst["notices"]),
+            })
+            if lst["should_reject"]:
+                yield sse({"type": "reject", "answer": lst["answer"], "confidence": lst["confidence"]})
+            else:
+                yield sse({"type": "delta", "text": lst["answer"]})
+            yield sse({
+                "type": "done",
+                "answer": lst["answer"],
+                "citations": [],
+                "notices": lst["notices"],
+                "confidence": lst["confidence"],
+                "should_reject": lst["should_reject"],
+                "hallucination_risk": False,
+                "rewritten_query": req.query,
+                "retrieved": [],
+                "intent": "list",
+            })
+            return
 
         # ② 检索（慢，约 5 秒/候选，但已有提前结束）
         out = retriever.retrieve_best(rw["candidates"], top_k=req.top_k)
