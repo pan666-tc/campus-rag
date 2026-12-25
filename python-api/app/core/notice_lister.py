@@ -76,15 +76,18 @@ def list_notices(
     top_k: int = 10,
     limit: int = 5,
     min_score: float = LIST_CHUNK_MIN_SCORE,
+    topic: str = "",
 ) -> Dict:
     """返回公告清单与模板答案。
 
     两路证据合并：
       A. 标题主题匹配：公告标题含主题词/同义词即纳入，score 记 1.0（最强证据）
       B. 块检索补充：标题没命中、但正文相关的公告，按块级最高分 ≥ min_score 纳入
-    同一 doc_id 只保留一条，A 路优先。
+    同一公告标题只保留一条，A 路优先。
+
+    topic：外部（LLM 查询理解）已抽好的主题词；为空则退回规则抽取 extract_topic。
     """
-    topic = extract_topic(query)
+    topic = topic or extract_topic(query)
     keywords = _topic_keywords(topic)
 
     # ---- A 路：标题匹配（在已建索引的 chunks 上遍历）----

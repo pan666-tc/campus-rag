@@ -31,9 +31,10 @@ sys.path.insert(0, str(ROOT / "app"))
 from core.chunker import StructureAwareChunker
 from core.retriever import HybridRetriever
 from core.rewriter import RuleBasedRewriter
+from core.llm_rewriter import LLMRewriter, understand_query
 
 DATA = ROOT / "data" / "mock" / "notices_50.json"
-OUT = ROOT / "calibrate_threshold_result.txt"
+OUT = ROOT / "calibrate_threshold_llm_result.txt"
 
 # 正样本：(是否口语化, 问题)
 POS = [
@@ -124,13 +125,14 @@ def main():
     ret = HybridRetriever(enable_vector=True, enable_rerank=True)
     ret.build_index(chunks)
     rw = RuleBasedRewriter()
+    llm_rw = LLMRewriter()
     print(f"索引就绪 {time.time()-t0:.1f}s，块数 {len(chunks)}", flush=True)
 
     def collect(cases_with_flag, tag):
         rows = []
         for flag, q in cases_with_flag:
-            r = rw.rewrite(q)
-            out = ret.retrieve_best(r["candidates"], top_k=5)
+            u = understand_query(q, llm_rw, rw)
+            out = ret.retrieve_best(u["candidates"], top_k=5)
             rows.append({
                 "q": q,
                 "flag": flag,
@@ -145,7 +147,7 @@ def main():
 
     lines = []
     lines.append("=" * 76)
-    lines.append("拒答阈值标定 v2（完整链路：Query Rewrite + 混合检索 + Rerank）")
+    lines.append("拒答阈值标定 v3（LLM 查询理解 + 混合检索 + Rerank）")
     lines.append(f"正样本 {len(pos_rows)} 条 / 负样本 {len(neg_rows)} 条")
     lines.append("=" * 76)
 

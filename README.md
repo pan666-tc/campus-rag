@@ -7,7 +7,7 @@
 - **混合检索**：BM25 + bge 向量 + RRF 融合 + bge-reranker 精排，每个组件的贡献都有消融实验数据支撑
 - **可信问答**：top-1 `rerank_score` 作置信度，阈值 0.95 拒答（标定安全区间 0.9367~0.9611），答不上就明说，不硬编
 - **引用溯源**：生成强制带 `[n]` 引用，配合防幻觉 prompt，人工核验引用正确率 100%
-- **问法鲁棒**：规则版 Query Rewrite 覆盖口语问法；查询意图识别把"最近有哪些 X"这类列表查询分流到公告清单应答
+- **问法鲁棒**：检索前先用大模型理解口语化问题、整理成规范检索式并识别意图（规则改写兜底），不再靠人工一条条补词表；列表式查询（"最近有哪些 X"）分流到公告清单应答
 - **流式体验**：SSE 三层贯通，首字即显，不用干等十几秒
 
 **研究文档**：实验数据与对比分析见 [docs/experiments.md](docs/experiments.md)，技术设计见 [docs/design.md](docs/design.md)，版本改动见 [CHANGELOG.md](CHANGELOG.md)。
@@ -25,7 +25,7 @@ Java 业务端（Spring Boot 3 + MyBatis-Plus + H2 + JWT + Spring Security）
   │  HTTP（RestTemplate）→ http://localhost:8000/api/rag/query
   ▼
 Python RAG 服务（FastAPI）
-  Query Rewrite（规则版，口语→规范）→ 分块 → BM25 + bge 向量 → RRF 融合 → bge-reranker
+  查询理解（LLM 优先，规则兜底）→ 分块 → BM25 + bge 向量 → RRF 融合 → bge-reranker
   → 置信度阈值拒答 → LLM 生成 + 强制引用
 ```
 
@@ -155,7 +155,7 @@ D:\campus-rag\
 │   ├── app\
 │   │   ├── main.py        # FastAPI 入口，/api/rag/query、/health
 │   │   ├── config.py      # 数据源切换（DATA_SOURCE = mock / wechat）
-│   │   ├── core\          # chunker / retriever / generator / rewriter（规则版 Query Rewrite）
+│   │   ├── core\          # chunker / retriever / generator / llm_rewriter（LLM 查询理解）/ rewriter（规则兜底）/ intent / notice_lister
 │   │   │                  # intent（查询意图识别）/ notice_lister（公告列表应答，见第十四节）
 │   │   ├── index\         # vector_index / reranker
 │   │   └── data\          # 数据加载器（mock_loader、wechat_loader）
@@ -220,6 +220,6 @@ D:\campus-rag\
 
 | 文档 | 内容 |
 |---|---|
-| [docs/design.md](docs/design.md) | 关键参数、规则版 Query Rewrite、SSE 流式输出 |
+| [docs/design.md](docs/design.md) | 关键参数、查询理解（LLM 优先 + 规则兜底）、SSE 流式输出 |
 | [docs/experiments.md](docs/experiments.md) | 消融实验、阈值-准确率曲线、耗时分解、幻觉人工核验、意图识别与列表应答 |
 | [CHANGELOG.md](CHANGELOG.md) | 各版本改动记录 |

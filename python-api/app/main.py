@@ -24,6 +24,7 @@ from pydantic import BaseModel
 
 from core.intent import detect_intent
 from core.notice_lister import list_notices
+from core.llm_rewriter import LLMRewriter, understand_query
 
 app = FastAPI(title="深圳大学计软学院 RAG 问答系统")
 
@@ -62,6 +63,7 @@ def _get_engine():
     _engine["retriever"] = retriever
     _engine["generator"] = LLMGenerator()
     _engine["rewriter"] = RuleBasedRewriter()
+    _engine["llm_rewriter"] = LLMRewriter()
     _engine["chunks"] = chunks
     return _engine
 
@@ -102,18 +104,20 @@ async def rag_query(req: QueryReq):
     generator = eng["generator"]
     rewriter = eng["rewriter"]
 
-    # 0. 规则版 Query Rewrite：口语问法 → 规范检索式（多候选，检索时取最高分）
-    rw = rewriter.rewrite(req.query)
+    # 0. 查询理解：LLM 优先整理需求（改写 + 意图 + 主题），规则兜底
+    u = understand_query(req.query, eng["llm_rewriter"], rewriter)
 
     # 0.5 意图分流：列表式查询（"最近有讲座吗"）走公告聚合，不走单文档阈值+LLM
-    intent = detect_intent(req.query)
-    if intent == "list":
-        lst = list_notices(retriever, rw["candidates"], req.query, top_k=max(req.top_k * 2, 10))
+    if u["intent"] == "list":
+        lst = list_notices(
+            retriever, u["candidates"], req.query,
+            top_k=max(req.top_k * 2, 10), topic=u["topic"],
+        )
         return {
             "query": req.query,
             "intent": "list",
-            "rewritten_query": req.query,
-            "rewrite_rules": rw["rules"],
+            "rewritten_query": u["rewritten"],
+            "rewrite_used": u["used"],
             "answer": lst["answer"],
             "citations": [],
             "notices": lst["notices"],
@@ -124,7 +128,7 @@ async def rag_query(req: QueryReq):
         }
 
     # 1. 混合检索 + 置信度（多候选取最优）
-    out = retriever.retrieve_best(rw["candidates"], top_k=req.top_k)
+    out = retriever.retrieve_best(u["candidates"], top_k=req.top_k)
     results = out["results"]
     confidence = out["confidence"]
 
@@ -140,7 +144,7 @@ async def rag_query(req: QueryReq):
         "query": req.query,
         "intent": "qa",
         "rewritten_query": out.get("query_used", req.query),
-        "rewrite_rules": rw["rules"],
+        "rewrite_used": u["used"],
         "answer": gen["answer"],
         "citations": gen["citations"],
         "confidence": gen["confidence"],
@@ -190,13 +194,21 @@ def rag_query_stream(req: QueryReq):
             "threshold": req.threshold,
         })
 
-        # ①.5 列表式查询：公告聚合应答，不做单文档阈值拒答，也不调用 LLM
-        if intent == "list":
-            lst = list_notices(retriever, rw["candidates"], req.query, top_k=max(req.top_k * 2, 10))
+        # ①.5 LLM 查询理解（慢，放生成器内不阻塞首屏 meta）：改写 + 意图 + 主题，规则兜底
+        u = understand_query(req.query, eng["llm_rewriter"], rewriter)
+        final_intent = u["intent"]
+
+        # 列表式查询：公告聚合应答，不做单文档阈值拒答，也不调用 LLM 生成
+        if final_intent == "list":
+            lst = list_notices(
+                retriever, u["candidates"], req.query,
+                top_k=max(req.top_k * 2, 10), topic=u["topic"],
+            )
             yield sse({
                 "type": "retrieval",
                 "intent": "list",
-                "rewritten_query": req.query,
+                "rewritten_query": u["rewritten"],
+                "rewrite_used": u["used"],
                 "confidence": lst["confidence"],
                 "chunk_count": len(lst["notices"]),
             })
@@ -212,14 +224,14 @@ def rag_query_stream(req: QueryReq):
                 "confidence": lst["confidence"],
                 "should_reject": lst["should_reject"],
                 "hallucination_risk": False,
-                "rewritten_query": req.query,
+                "rewritten_query": u["rewritten"],
                 "retrieved": [],
                 "intent": "list",
             })
             return
 
         # ② 检索（慢，约 5 秒/候选，但已有提前结束）
-        out = retriever.retrieve_best(rw["candidates"], top_k=req.top_k)
+        out = retriever.retrieve_best(u["candidates"], top_k=req.top_k)
         results = out["results"]
         confidence = float(out.get("confidence") or 0.0)
         used_query = out.get("query_used", req.query)
@@ -227,6 +239,7 @@ def rag_query_stream(req: QueryReq):
         yield sse({
             "type": "retrieval",
             "rewritten_query": used_query,
+            "rewrite_used": u["used"],
             "confidence": round(confidence, 3),
             "chunk_count": len(results),
         })
@@ -288,5 +301,5 @@ async def health():
         "chunk_count": len(eng.get("chunks", [])),
         "llm": eng["generator"].model if eng["generator"].use_llm else "mock",
         "rerank": eng["retriever"].enable_rerank,
-        "rewrite": "rule",
+        "rewrite": "llm+rule",
     }
