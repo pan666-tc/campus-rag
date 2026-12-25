@@ -16,6 +16,9 @@ java-api/data/
 node_modules/
 dist/
 
+# Vite 缓存
+frontend/.vite/
+
 # 模型权重（体积大，走本机缓存，不进仓库）
 models/
 
