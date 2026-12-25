@@ -6,11 +6,11 @@ r"""阈值-准确率曲线实验
     以及 0.95 为什么是拐点、两侧余量各有多少。
 
 做法：
-    走完整线上链路（Query Rewrite + 混合检索 + Rerank），对 30 条正样本、25 条负样本
+    走完整线上链路（Query Rewrite + 混合检索 + Rerank），对 35 条正样本、26 条负样本
     逐条算出置信度（top-1 rerank_score），然后扫描阈值 t，统计：
       - 正通过：正样本中 conf >= t 的数量（这些会被回答）
       - 负误放：负样本中 conf >= t 的数量（这些会被错误地回答 → 幻觉/误答）
-      - 总准确率 = (正通过 + 负拒答) / 55
+      - 总准确率 = (正通过 + 负拒答) / 61
     另外找三个关键点：最优阈值、安全余量、以及 0.95 的处境。
 
 用法：
@@ -37,7 +37,7 @@ from core.rewriter import RuleBasedRewriter
 DATA = ROOT / "data" / "mock" / "notices_50.json"
 OUT = ROOT / "eval_threshold_curve_result.txt"
 
-# 与 calibrate_threshold.py 的 v2 样本同一份（30 正 + 25 负）
+# 与 calibrate_threshold.py 的 v2 样本同一份（35 正 + 26 负）
 POS = [
     (False, "国家奖学金名额分配是多少？"),
     (False, "推免复试的日程安排"),
@@ -69,11 +69,15 @@ POS = [
     (True, "英语分级考试怎么安排"),
     (True, "数模竞赛报名时间"),
     (True, "图书馆几点开门"),
+    # 2026-12 扩展语料后，以下 5 条原负样本在语料里已有对应公告，改判为正
+    (False, "学校食堂的营业时间"),
+    (False, "图书馆预约座位的办法"),
+    (False, "学校游泳池开放吗"),
+    (False, "校车时刻表"),
+    (True, "宿舍空调维修电话"),
 ]
 
 NEG = [
-    (False, "学校食堂的营业时间"),
-    (False, "图书馆预约座位的办法"),
     (False, "校园里哪里可以办护照"),
     (False, "学校体育场的开放时间"),
     (False, "学生宿舍的收费标准"),
@@ -88,15 +92,19 @@ NEG = [
     (False, "学费什么时候交"),
     (False, "怎么加入学生会"),
     (False, "考研怎么择校"),
-    (False, "学校游泳池开放吗"),
-    (False, "校车时刻表"),
     (False, "快递站在哪"),
     (False, "怎么办理户口迁移"),
     (True, "校医院体检预约流程"),
     (True, "本学期研究生复试分数线是多少"),
-    (True, "宿舍空调维修电话"),
     (True, "中南大学图书馆在哪"),
     (False, "深圳大学排名多少"),
+    # 2026-12 扩展语料后补充的新负样本
+    (False, "校园卡怎么注销"),
+    (False, "宿舍可以养宠物吗"),
+    (False, "教室借用怎么申请"),
+    (False, "毕业证丢了怎么办理"),
+    (False, "学生证优惠卡怎么充磁"),
+    (True, "银行卡怎么激活"),
 ]
 
 
@@ -141,7 +149,7 @@ def main():
         lines.append(s)
 
     p("=" * 78)
-    p("阈值-准确率曲线（完整链路：改写 + 混合检索 + Rerank，30 正 / 25 负）")
+    p(f"阈值-准确率曲线（完整链路：改写 + 混合检索 + Rerank，{npos} 正 / {nneg} 负）")
     p("=" * 78)
     p(f"正样本分数 [{min(ps):.4f}, {max(ps):.4f}]  均值 {sum(ps)/npos:.4f}")
     p(f"负样本分数 [{min(ns):.4f}, {max(ns):.4f}]  均值 {sum(ns)/nneg:.4f}")
@@ -174,7 +182,7 @@ def main():
     margin_up = min(ps) - 0.95
     p(f"当前阈值 0.95：距最高负样本余量 {margin_down:.4f}，距最低正样本余量 {margin_up:.4f}")
     if margin_up > 0 and margin_down > 0:
-        p("→ 0.95 落在安全区间内，两侧均有正余量，55/55 全对")
+        p(f"→ 0.95 落在安全区间内，两侧均有正余量，{npos+nneg}/{npos+nneg} 全对")
     else:
         p("→ 注意：0.95 不在安全区间内")
 
